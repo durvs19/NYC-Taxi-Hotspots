@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Data (too big for GitHub - download train.csv from Kaggle)
+*.csv
+!results/*.csv
+data/
+data_test/
+*.parquet
+*.npz
+
+# Spark / IDE / OS
+spark-warehouse/
+metastore_db/
+derby.log
+.idea/
+.vscode/
+.DS_Store

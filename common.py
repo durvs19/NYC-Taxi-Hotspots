@@ -1,0 +1,45 @@
+"""Shared helpers: Spark session, coordinate conversion, loading points as numpy blocks."""
+import math
+import numpy as np
+from pyspark.sql import SparkSession
+
+# Reference point (lower Manhattan) used to project lat/lon onto a flat x/y grid in metres.
+LAT0, LON0 = 40.7128, -74.0060
+R_EARTH = 6_371_000.0  # metres
+
+# Rough bounding box around New York City. Anything outside is treated as bad GPS.
+LAT_MIN, LAT_MAX = 40.49, 40.92
+LON_MIN, LON_MAX = -74.27, -73.68
+
+
+def get_spark(master="local[*]", app="NYC-Taxi-KMeans", driver_mem="4g"):
+    spark = (SparkSession.builder
+             .master(master)
+             .appName(app)
+             .config("spark.driver.memory", driver_mem)
+             .config("spark.ui.showConsoleProgress", "false")
+             .getOrCreate())
+    spark.sparkContext.setLogLevel("ERROR")
+    return spark
+
+
+def xy_to_latlon(x, y):
+    """Inverse of the projection in prepare_data.py (metres -> degrees)."""
+    lat = LAT0 + np.degrees(np.asarray(y) / R_EARTH)
+    lon = LON0 + np.degrees(np.asarray(x) / (R_EARTH * math.cos(math.radians(LAT0))))
+    return lat, lon
+
+
+def _rows_to_block(rows):
+    arr = np.array([(r[0], r[1]) for r in rows], dtype=np.float64)
+    return [arr] if len(arr) else []
+
+
+def load_blocks(spark, path):
+    """Read cleaned Parquet and turn every partition into ONE numpy array of shape (n, 2).
+
+    Working on whole blocks (instead of one Python object per point) lets each worker use
+    vectorised numpy, which is much faster, while the Spark logic (map -> reduceByKey) stays the same.
+    """
+    df = spark.read.parquet(path).select("x", "y")
+    return df.rdd.mapPartitions(_rows_to_block)
