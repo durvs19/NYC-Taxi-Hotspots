@@ -40,18 +40,79 @@ def xy_to_latlon(x, y):
 
 
 def _rows_to_block(rows):
-    arr = np.array([(r[0], r[1]) for r in rows], dtype=np.float64)
+    arr = np.array([tuple(r) for r in rows], dtype=np.float64)
     return [arr] if len(arr) else []
 
 
-def load_blocks(spark, path):
+def load_blocks(spark, path, cols=("x", "y"), where=None):
     """Read cleaned Parquet and turn every partition into ONE numpy array of shape (n, 2).
 
     Working on whole blocks (instead of one Python object per point) lets each worker use
     vectorised numpy, which is much faster, while the Spark logic (map -> reduceByKey) stays the same.
     """
-    df = spark.read.parquet(path).select("x", "y")
+    df = spark.read.parquet(path).select(*cols)
+    if where:
+        df = df.filter(where)
     return df.rdd.mapPartitions(_rows_to_block)
+
+
+def latlon_to_xy(lat, lon):
+    """Inverse of xy_to_latlon (degrees -> metres)."""
+    x = math.radians(lon - LON0) * R_EARTH * math.cos(math.radians(LAT0))
+    y = math.radians(lat - LAT0) * R_EARTH
+    return x, y
+
+
+LANDMARKS = {
+    "Times Square":        (40.7580, -73.9855),
+    "Penn Station":        (40.7506, -73.9971),
+    "Grand Central":       (40.7527, -73.9772),
+    "JFK Airport":         (40.6413, -73.7781),
+    "LaGuardia Airport":   (40.7769, -73.8740),
+    "Newark Airport":      (40.6895, -74.1745),
+    "Wall Street":         (40.7074, -74.0113),
+    "World Trade Center":  (40.7127, -74.0134),
+    "Empire State Bldg":   (40.7484, -73.9967),
+    "Rockefeller Center":  (40.7587, -73.9787),
+    "Central Park":        (40.7851, -73.9683),
+    "Upper East Side":     (40.7736, -73.9566),
+    "Upper West Side":     (40.7870, -73.9754),
+    "Harlem":              (40.8116, -73.9465),
+    "East Village":        (40.7265, -73.9815),
+    "West Village":        (40.7358, -74.0036),
+    "SoHo":                (40.7233, -74.0030),
+    "Midtown East":        (40.7549, -73.9714),
+    "Chelsea":             (40.7465, -74.0014),
+    "Brooklyn Heights":    (40.6960, -73.9937),
+    "Williamsburg":        (40.7081, -73.9571),
+    "Astoria":             (40.7721, -73.9301),
+    "Flushing":            (40.7675, -73.8330),
+    "Staten Island Ferry": (40.6437, -74.0736),
+}
+
+
+def nearest_landmark(lat, lon):
+    best, best_d = None, float("inf")
+    for name, (la, lo) in LANDMARKS.items():
+        d = (lat - la) ** 2 + (lon - lo) ** 2
+        if d < best_d:
+            best_d = d; best = name
+    return best
+
+
+def time_slots():
+    periods = [
+        ("night",     "hour BETWEEN 0 AND 5"),
+        ("morning",   "hour BETWEEN 6 AND 11"),
+        ("afternoon", "hour BETWEEN 12 AND 17"),
+        ("evening",   "hour BETWEEN 18 AND 23"),
+    ]
+    slots = []
+    for day, day_filter in (("weekday", "weekend = 0"), ("weekend", "weekend = 1")):
+        for period, time_filter in periods:
+            slots.append({"name": f"{day}_{period}",
+                          "where": f"{day_filter} AND {time_filter}"})
+    return slots
 
 
 def load_points(spark, path):

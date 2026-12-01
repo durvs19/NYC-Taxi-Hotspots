@@ -19,9 +19,10 @@ import time
 
 import numpy as np
 
-from common import get_spark, load_blocks, load_points, shuffle_metrics, xy_to_latlon
+from common import get_spark, load_blocks, load_points, shuffle_metrics, xy_to_latlon, \
+    nearest_landmark, time_slots
 from kmeans import (init_centroids, parallel_kmeans, sequential_kmeans, mllib_kmeans,
-                    centroid_difference, naive_kmeans)
+                    centroid_difference, naive_kmeans, hourly_cluster_counts)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -210,6 +211,96 @@ def exp_ablation(a):
     spark.stop()
 
 
+def exp_temporal(a, n):
+    print(f"\n[8] temporal hotspots on {n:,} points, K={a.k}")
+    spark = session(a.master); sc = spark.sparkContext
+
+    if "hour" not in spark.read.parquet(path_for(a.data, n)).columns:
+        print("   data has no 'hour' column, skipping"); spark.stop(); return
+
+    blocks = load_blocks(spark, path_for(a.data, n))
+    c0 = init_centroids(blocks, a.k, a.seed)
+    G_res = parallel_kmeans(sc, blocks, c0, a.max_iter, a.tol, verbose=True)
+    G = G_res["centroids"]
+    G_lat, G_lon = xy_to_latlon(G[:, 0], G[:, 1])
+    total_g = sum(G_res["counts"].values())
+    g_rows = []
+    for j in range(len(G)):
+        cnt = G_res["counts"].get(j, 0)
+        g_rows.append({"cluster": j, "lat": round(float(G_lat[j]), 5),
+                       "lon": round(float(G_lon[j]), 5),
+                       "x_m": round(float(G[j, 0]), 1), "y_m": round(float(G[j, 1]), 1),
+                       "pickups": cnt, "share_pct": round(100 * cnt / total_g, 2),
+                       "area": nearest_landmark(float(G_lat[j]), float(G_lon[j]))})
+    write_csv("results/temporal_global_centroids.csv", g_rows)
+
+    blocks_full = load_blocks(spark, path_for(a.data, n),
+                              cols=("x", "y", "hour", "weekend")).cache()
+    blocks_full.count()
+    counts_arr = hourly_cluster_counts(blocks_full, G)
+    blocks_full.unpersist()
+    total_all = int(counts_arr.sum())
+    h_rows = []
+    for we in range(2):
+        for h in range(24):
+            for j in range(a.k):
+                cnt = int(counts_arr[we, h, j])
+                if cnt > 0:
+                    h_rows.append({"weekend": we, "hour": h, "cluster": j,
+                                   "count": cnt,
+                                   "share_pct": round(100 * cnt / total_all, 4)})
+    write_csv("results/temporal_hourly.csv", h_rows)
+
+    slot_rows, centroid_rows = [], []
+    for slot in time_slots():
+        print(f"  slot: {slot['name']}")
+        s_blocks = load_blocks(spark, path_for(a.data, n), where=slot["where"]).cache()
+        s_blocks.count()
+
+        warm = parallel_kmeans(sc, s_blocks, G.copy(), a.max_iter, a.tol, cache=False)
+        cold_c0 = init_centroids(s_blocks, a.k, a.seed)
+        cold = parallel_kmeans(sc, s_blocks, cold_c0, a.max_iter, a.tol, cache=False)
+        s_blocks.unpersist()
+
+        ratio = round(warm["wssse"] / cold["wssse"], 4) if cold["wssse"] > 0 else ""
+        slot_rows.append({"slot": slot["name"], "start": "warm",
+                          "iterations": warm["iterations"], "time_s": round(warm["time"], 3),
+                          "wssse": f'{warm["wssse"]:.4e}', "wssse_ratio": ratio})
+        slot_rows.append({"slot": slot["name"], "start": "cold",
+                          "iterations": cold["iterations"], "time_s": round(cold["time"], 3),
+                          "wssse": f'{cold["wssse"]:.4e}', "wssse_ratio": ""})
+
+        warm_diff = centroid_difference(warm["centroids"], G)
+        cold_diff = centroid_difference(cold["centroids"], G)
+        for start, res, diff in (("warm", warm, warm_diff), ("cold", cold, cold_diff)):
+            clat, clon = xy_to_latlon(res["centroids"][:, 0], res["centroids"][:, 1])
+            total_s = sum(res["counts"].values())
+            for j in range(len(G)):
+                cnt = res["counts"].get(j, 0)
+                centroid_rows.append({
+                    "slot": slot["name"], "start": start, "cluster": j,
+                    "lat": round(float(clat[j]), 5), "lon": round(float(clon[j]), 5),
+                    "share_pct": round(100 * cnt / total_s, 2) if total_s > 0 else 0,
+                    "drift_m": round(float(diff[j]), 1),
+                })
+        print(f"    warm: {warm['iterations']} iters  cold: {cold['iterations']} iters  "
+              f"wssse ratio: {ratio}")
+
+    write_csv("results/temporal_slots.csv", slot_rows)
+    write_csv("results/temporal_centroids.csv", centroid_rows)
+
+    final_path = "results/final_clusters.csv"
+    if os.path.exists(final_path):
+        with open(final_path) as f:
+            final_rows = list(csv.DictReader(f))
+        for row in final_rows:
+            row["area"] = nearest_landmark(float(row["lat"]), float(row["lon"]))
+        write_csv(final_path, final_rows)
+        print("   updated results/final_clusters.csv with area")
+
+    spark.stop()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data")
@@ -226,7 +317,7 @@ def main():
     ap.add_argument("--ablation-sizes", type=int, nargs="+", dest="ablation_sizes", default=None)
     ap.add_argument("--ablation-iter", type=int, default=5, dest="ablation_iter")
     ap.add_argument("--only", choices=["correctness", "choose_k", "data_size", "speedup",
-                                        "caching", "final", "ablation"])
+                                        "caching", "final", "ablation", "temporal"])
     a = ap.parse_args()
 
     available = [n for n in a.sizes if os.path.exists(path_for(a.data, n))]
@@ -243,6 +334,7 @@ def main():
         "caching": lambda: exp_caching(a, mid),
         "final": lambda: exp_final(a, large),
         "ablation": lambda: exp_ablation(a),
+        "temporal": lambda: exp_temporal(a, large),
     }
     t0 = time.time()
     for name, fn in plan.items():

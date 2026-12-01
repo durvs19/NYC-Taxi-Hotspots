@@ -106,6 +106,22 @@ def mllib_kmeans(blocks, centroids, max_iter=20, tol=1.0):
     return {"centroids": np.array(model.clusterCenters), "time": elapsed, "wssse": float(wssse)}
 
 
+def hourly_cluster_counts(blocks, centroids):
+    """One pass over (x,y,hour,weekend) blocks → array shape (2, 24, K)."""
+    k = len(centroids)
+
+    def _count(block):
+        pts = block[:, :2]
+        hour = block[:, 2].astype(int).clip(0, 23)
+        wknd = block[:, 3].astype(int).clip(0, 1)
+        idx, _ = _nearest(pts, centroids)
+        c = np.zeros((2, 24, k), dtype=np.int64)
+        np.add.at(c, (wknd, hour, idx), 1)
+        return c
+
+    return blocks.map(_count).reduce(lambda a, b: a + b)
+
+
 def naive_kmeans(sc, points, centroids, mode="per_point_reduce", max_iter=20, tol=1.0, cache=True):
     """K-Means on a point-level RDD using three aggregation strategies.
 
