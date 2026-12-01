@@ -4,12 +4,12 @@ Identify popular taxi pickup zones in New York City using parallel K-Means clust
 
 ## Environment
 
-| Component | Version |
-|-----------|---------|
-| Python    | 3.14.8  |
-| PySpark   | 4.3.0   |
-| NumPy     | 2.5.5   |
-| Matplotlib| 3.11.2  |
+| Component  | Version |
+|------------|---------|
+| Python     | 3.14.8  |
+| PySpark    | 4.3.0   |
+| NumPy      | 2.5.5   |
+| Matplotlib | 3.11.2  |
 
 **Machine:** Apple M4, 16 GB RAM, macOS 15. Spark runs in local mode (`local[*]`, up to 10 cores).
 
@@ -70,18 +70,8 @@ python make_plots.py
 
 ## Reused vs Our Own Code
 
-**Reused / standard libraries:**
-- PySpark RDD API and `SparkSession` — Apache Spark (open source)
-- `pyspark.mllib.clustering.KMeans` — used as a correctness and speed baseline only
-- NumPy vectorised operations (`np.argmin`, `np.add.at`, `np.bincount`) — standard library usage
-- Matplotlib for all plots
+Standard libraries used: PySpark RDD API and SparkSession (Apache Spark, open source), `pyspark.mllib.clustering.KMeans` as a correctness and speed baseline only, NumPy vectorised operations, and Matplotlib for plots.
 
-**Our own code (written for this project):**
-- `common.py` — `load_blocks` (block-based Parquet loader), `load_points`, `shuffle_metrics` (Spark UI REST API query), `time_slots`, `LANDMARKS`, `nearest_landmark`, `latlon_to_xy`
-- `kmeans.py` — `parallel_kmeans` (block-based RDD K-Means with pre-aggregation), `naive_kmeans` (three naïve aggregation modes for the ablation study), `hourly_cluster_counts`
-- `prepare_data.py` — full data cleaning pipeline (coordinate projection, timezone conversion, NYC bounding-box filtering)
-- `run_experiments.py` — all experiment functions (`exp_correctness`, `exp_speedup`, `exp_caching`, `exp_ablation`, `exp_temporal`, etc.)
-- `make_plots.py` — all figures
-- `make_fake_data.py` — synthetic data generator with time-dependent hotspot weights
+Everything else was written for this project. `common.py` contains the block-based Parquet loader, the Spark UI REST API query for shuffle metrics, and the time slot and landmark helpers. `kmeans.py` contains the block-based parallel K-Means with pre-aggregation (`parallel_kmeans`), the three naïve aggregation modes for the ablation study (`naive_kmeans`), and `hourly_cluster_counts`. `prepare_data.py` is a full data cleaning pipeline covering coordinate projection, timezone conversion, and NYC bounding-box filtering. `run_experiments.py` and `make_plots.py` contain all experiment logic and figures. `make_fake_data.py` is a synthetic data generator with time-dependent hotspot weights.
 
-The core idea — pre-aggregating K partial sums per partition on the map side so only K records (not N points) cross the shuffle — is our own design. The ablation study (`naive_kmeans` with `per_point_group`, `per_point_reduce`, `partition_python` modes) and the temporal warm-start analysis are original experiments not taken from any reference.
+The core idea — pre-aggregating K partial sums per partition on the map side so only K records (not N points) cross the shuffle — is our own design. The ablation study and the temporal warm-start analysis are original experiments.
