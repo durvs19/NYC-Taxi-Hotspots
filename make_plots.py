@@ -1,16 +1,20 @@
 """Step 4 - Turn results/*.csv into figures/*.png for the Results slides."""
 import csv
 import os
+from collections import defaultdict
 
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator
 import numpy as np
 
 os.makedirs("figures", exist_ok=True)
 plt.rcParams.update({"figure.dpi": 150, "font.size": 11, "axes.spines.top": False,
                      "axes.spines.right": False})
 BLUE = "#2563eb"
+RED  = "#dc2626"
 
 
 def read(name):
@@ -41,7 +45,11 @@ if os.path.exists("results/map_sample.npz"):
 rows = read("final_clusters")
 if rows:
     top = rows[:10]
-    labels = [f"#{r['rank']} ({float(r['lat']):.3f}, {float(r['lon']):.3f})" for r in top]
+    labels = []
+    for r in top:
+        area = r.get("area", "")
+        labels.append(f"#{r['rank']} {area}" if area
+                      else f"#{r['rank']} ({float(r['lat']):.3f}, {float(r['lon']):.3f})")
     plt.figure(figsize=(8, 5))
     plt.barh(labels[::-1], [float(r["share_pct"]) for r in top][::-1], color=BLUE)
     plt.xlabel("% of all pickups"); plt.title("Top 10 pickup hotspots")
@@ -85,11 +93,12 @@ if rows:
 rows = read("caching")
 if rows:
     plt.figure(figsize=(6, 4))
-    for flag, col, lab in (("True", BLUE, "with cache()"), ("False", "#dc2626", "without cache()")):
+    for flag, col, lab in (("True", BLUE, "with cache()"), ("False", RED, "without cache()")):
         sub = [r for r in rows if r["cache"] == flag]
         plt.plot([int(r["iteration"]) for r in sub], [float(r["time_s"]) for r in sub], "o-",
                  color=col, label=lab)
     plt.xlabel("iteration"); plt.ylabel("time (s)"); plt.title("Effect of caching"); plt.legend()
+    plt.gca().xaxis.set_major_locator(MaxNLocator(integer=True))
     save("caching")
 
 # 7. correctness table printed for the slide
@@ -99,3 +108,101 @@ if rows:
     for r in rows:
         print(f"  {r['method']:22s} time {r['time_s']:>7}s  WSSSE {r['wssse']}  "
               f"mean diff {r['mean_centroid_diff_m']} m  max diff {r['max_centroid_diff_m']} m")
+
+# 8. ablation
+rows = read("ablation")
+if rows:
+    MODE_LABELS = {"ours": "block numpy\n(ours)", "per_point_group": "groupByKey",
+                   "per_point_reduce": "reduceByKey", "partition_python": "mapPartitions\n(Python)"}
+    n = max(int(r["n"]) for r in rows)
+    sub = [r for r in rows if int(r["n"]) == n]
+    labels = [MODE_LABELS.get(r["mode"], r["mode"]) for r in sub]
+    times = [float(r["time_s"]) / max(int(r["iterations"]), 1) for r in sub]
+    shuffle = [max(int(r["shuffle_bytes_per_iter"]), 1) for r in sub]
+    colors = [RED if r["mode"] == "per_point_group" else BLUE for r in sub]
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
+    ax1.bar(labels, times, color=colors)
+    ax1.set_ylabel("seconds"); ax1.set_title("Time per iteration")
+    ax2.bar(labels, shuffle, color=colors, log=True)
+    ax2.set_ylabel("bytes (log scale)"); ax2.set_title("Shuffle bytes per iteration")
+    save("ablation")
+
+# 9. hourly pickup profile
+rows = read("temporal_hourly")
+if rows:
+    by_hour = defaultdict(lambda: defaultdict(int))
+    for r in rows:
+        by_hour[int(r["weekend"])][int(r["hour"])] += int(r["count"])
+    hours = list(range(24))
+    plt.figure(figsize=(8, 4))
+    plt.plot(hours, [by_hour[0][h] for h in hours], "o-", color=BLUE, label="Weekday")
+    plt.plot(hours, [by_hour[1][h] for h in hours], "s-", color=RED, label="Weekend")
+    plt.xlabel("Hour of day (NYC local time)"); plt.ylabel("Total pickups")
+    plt.title("Pickup volume by hour"); plt.xticks(range(0, 24, 2)); plt.legend()
+    save("hourly_profile")
+
+# 10. cluster × hour lift heatmap
+rows = read("temporal_hourly")
+if rows:
+    k = max(int(r["cluster"]) for r in rows) + 1
+    C = np.zeros((2, 24, k))
+    for r in rows:
+        C[int(r["weekend"]), int(r["hour"]), int(r["cluster"])] = int(r["count"])
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    for we, ax, title in ((0, axes[0], "Weekday"), (1, axes[1], "Weekend")):
+        overall = C[we].sum(axis=0) / max(C[we].sum(), 1)
+        hour_total = C[we].sum(axis=1, keepdims=True)
+        share_in_hour = C[we] / np.maximum(hour_total, 1)
+        lift = share_in_hour / np.maximum(overall[np.newaxis, :], 1e-9)
+        norm = mcolors.TwoSlopeNorm(vmin=0.0, vcenter=1.0, vmax=max(float(lift.max()), 1.5))
+        im = ax.imshow(lift.T, aspect="auto", cmap="RdBu_r", norm=norm, origin="lower")
+        ax.set_xlabel("Hour of day"); ax.set_ylabel("Cluster")
+        ax.set_title(f"{title} — cluster activity lift")
+        ax.set_xticks(range(0, 24, 2)); ax.set_xticklabels(range(0, 24, 2))
+        plt.colorbar(im, ax=ax, label="lift (1 = average)")
+    save("lift_heatmap")
+
+# 11. slot centroid small-multiple maps (2 rows × 4 cols)
+rows = read("temporal_centroids")
+if rows:
+    g_rows = read("temporal_global_centroids") or []
+    warm = [r for r in rows if r["start"] == "warm"]
+    slots = ["weekday_night", "weekday_morning", "weekday_afternoon", "weekday_evening",
+             "weekend_night", "weekend_morning", "weekend_afternoon", "weekend_evening"]
+    by_slot = {s: [r for r in warm if r["slot"] == s] for s in slots}
+    fig, axes = plt.subplots(2, 4, figsize=(16, 8))
+    for i, slot in enumerate(slots):
+        ax = axes[i // 4][i % 4]
+        data = by_slot[slot]
+        if data:
+            ax.scatter([float(r["lon"]) for r in data], [float(r["lat"]) for r in data],
+                       s=[float(r["share_pct"]) * 10 for r in data], color=BLUE, alpha=0.7)
+        if g_rows:
+            ax.scatter([float(r["lon"]) for r in g_rows], [float(r["lat"]) for r in g_rows],
+                       marker="x", color="grey", s=30, linewidths=1)
+        ax.set_title(slot.replace("_", "\n"), fontsize=9)
+        ax.set_xlim(-74.05, -73.75); ax.set_ylim(40.60, 40.85)
+        ax.set_aspect(1 / np.cos(np.radians(40.71)))
+        ax.tick_params(labelsize=7)
+    save("slot_maps")
+
+# 12. warm vs cold iterations per slot
+rows = read("temporal_slots")
+if rows:
+    seen = {}
+    for r in rows:
+        seen.setdefault(r["slot"], {})[r["start"]] = int(r["iterations"])
+    slot_names = list(seen.keys())
+    x = np.arange(len(slot_names))
+    w = 0.35
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.bar(x - w/2, [seen[s].get("warm", 0) for s in slot_names], w,
+           label="Warm start (from G)", color=BLUE)
+    ax.bar(x + w/2, [seen[s].get("cold", 0) for s in slot_names], w,
+           label="Cold start (random)", color=RED)
+    ax.set_xticks(x)
+    ax.set_xticklabels([s.replace("_", "\n") for s in slot_names], fontsize=9)
+    ax.set_ylabel("Iterations to converge")
+    ax.set_title("Warm vs cold start iterations per time slot")
+    ax.legend()
+    save("warm_cold_iters")

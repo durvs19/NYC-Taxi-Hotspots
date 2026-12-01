@@ -1,4 +1,4 @@
-# NYC Taxi Hotspots — Parallel K-Means on PySpark
+# NYC Taxi Hotspots: Parallel K-Means on PySpark
 
 Identify popular taxi pickup zones in New York City using parallel K-Means clustering on Spark RDDs. The main contribution is a block-based aggregation strategy that reduces shuffle size by ~400× compared to a naïve groupByKey implementation.
 
@@ -74,4 +74,4 @@ Standard libraries used: PySpark RDD API and SparkSession (Apache Spark, open so
 
 Everything else was written for this project. `common.py` contains the block-based Parquet loader, the Spark UI REST API query for shuffle metrics, and the time slot and landmark helpers. `kmeans.py` contains the block-based parallel K-Means with pre-aggregation (`parallel_kmeans`), the three naïve aggregation modes for the ablation study (`naive_kmeans`), and `hourly_cluster_counts`. `prepare_data.py` is a full data cleaning pipeline covering coordinate projection, timezone conversion, and NYC bounding-box filtering. `run_experiments.py` and `make_plots.py` contain all experiment logic and figures. `make_fake_data.py` is a synthetic data generator with time-dependent hotspot weights.
 
-The core idea — pre-aggregating K partial sums per partition on the map side so only K records (not N points) cross the shuffle — is our own design. The ablation study and the temporal warm-start analysis are original experiments.
+The core idea (pre-aggregating K partial sums per partition on the map side so only K records rather than N points cross the shuffle) is our own design. The ablation study and the temporal warm-start analysis are original experiments.
