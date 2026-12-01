@@ -11,12 +11,18 @@ R_EARTH = 6_371_000.0  # metres
 LAT_MIN, LAT_MAX = 40.49, 40.92
 LON_MIN, LON_MAX = -74.27, -73.68
 
+NYC_TZ = "America/New_York"
+N_PARTITIONS = 16
+
 
 def get_spark(master="local[*]", app="NYC-Taxi-KMeans", driver_mem="4g"):
     spark = (SparkSession.builder
              .master(master)
              .appName(app)
              .config("spark.driver.memory", driver_mem)
+             .config("spark.sql.session.timeZone", "UTC")          # parse timestamps as UTC
+             .config("spark.sql.files.minPartitionNum", N_PARTITIONS)
+             .config("spark.sql.files.openCostInBytes", 64 * 1024)
              .config("spark.ui.showConsoleProgress", "false")
              .getOrCreate())
     spark.sparkContext.setLogLevel("ERROR")

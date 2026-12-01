@@ -1,7 +1,8 @@
 """Step 1 - Data preparation.
 
-Reads the Kaggle "New York City Taxi Fare Prediction" train.csv, keeps only pickup coordinates,
-removes missing / invalid / outside-NYC points, converts degrees to metres and writes Parquet.
+Reads the Kaggle "New York City Taxi Fare Prediction" train.csv, keeps pickup coordinates and pickup time,
+removes missing / invalid / outside-NYC points, converts degrees to metres, converts the UTC timestamp
+to New York local hour + weekday (for the time-of-day experiment) and writes Parquet.
 It also writes fixed-size subsets (1M, 2M, 5M, 10M points) used by the data-size experiment.
 
 Usage:
@@ -14,7 +15,7 @@ import time
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType, IntegerType
 
-from common import get_spark, LAT0, LON0, R_EARTH, LAT_MIN, LAT_MAX, LON_MIN, LON_MAX
+from common import get_spark, LAT0, LON0, R_EARTH, LAT_MIN, LAT_MAX, LON_MIN, LON_MAX, NYC_TZ
 
 SCHEMA = StructType([
     StructField("key", StringType()),
@@ -45,25 +46,28 @@ def main():
     raw = spark.read.csv(a.input, header=True, schema=SCHEMA)
     if a.max_rows:
         raw = raw.limit(a.max_rows)
-    raw = raw.select("pickup_longitude", "pickup_latitude").cache()
+    raw = raw.select("pickup_datetime", "pickup_longitude", "pickup_latitude").cache()
     n_raw = raw.count()
 
-    # 1. remove missing values  2. keep only points inside the NYC bounding box
     clean = (raw.dropna()
                 .filter(F.col("pickup_latitude").between(LAT_MIN, LAT_MAX))
                 .filter(F.col("pickup_longitude").between(LON_MIN, LON_MAX)))
 
-    # 3. degrees -> metres (equirectangular projection around lower Manhattan).
-    #    1 deg latitude ~ 111 km everywhere, but 1 deg longitude ~ 84 km at NYC's latitude,
-    #    so using raw degrees would distort Euclidean distances.
+    ts = F.to_timestamp(F.substring("pickup_datetime", 1, 19), "yyyy-MM-dd HH:mm:ss")
+    local = F.from_utc_timestamp(ts, NYC_TZ)
+    clean = (clean.withColumn("local_ts", local)
+                  .filter(F.col("local_ts").isNotNull())
+                  .withColumn("hour", F.hour("local_ts"))
+                  .withColumn("dow", F.dayofweek("local_ts"))
+                  .withColumn("weekend", F.col("dow").isin(1, 7).cast("int")))
+
     k_lon = R_EARTH * math.cos(math.radians(LAT0)) * math.pi / 180.0
     k_lat = R_EARTH * math.pi / 180.0
     clean = (clean.withColumn("x", (F.col("pickup_longitude") - LON0) * k_lon)
                   .withColumn("y", (F.col("pickup_latitude") - LAT0) * k_lat)
                   .select("x", "y", F.col("pickup_latitude").alias("lat"),
-                          F.col("pickup_longitude").alias("lon")))
+                          F.col("pickup_longitude").alias("lon"), "hour", "dow", "weekend"))
 
-    # 4. store as Parquet (columnar + compressed)
     full_path = f"{a.out}/points_all.parquet"
     clean.repartition(a.partitions).write.mode("overwrite").parquet(full_path)
 
