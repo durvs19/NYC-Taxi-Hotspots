@@ -1,5 +1,8 @@
 """Shared helpers: Spark session, coordinate conversion, loading points as numpy blocks."""
+import json
 import math
+import urllib.request
+
 import numpy as np
 from pyspark.sql import SparkSession
 
@@ -49,3 +52,39 @@ def load_blocks(spark, path):
     """
     df = spark.read.parquet(path).select("x", "y")
     return df.rdd.mapPartitions(_rows_to_block)
+
+
+def load_points(spark, path):
+    """Read cleaned Parquet and return an RDD of individual (x, y) numpy arrays."""
+    df = spark.read.parquet(path).select("x", "y")
+    return df.rdd.map(lambda r: np.array([r.x, r.y], dtype=np.float64))
+
+
+def shuffle_metrics(sc, job_group):
+    """Return total shuffleWriteBytes for all stages in jobs tagged with job_group."""
+    try:
+        base = sc.uiWebUrl
+    except Exception:
+        base = "http://localhost:4040"
+    app_id = sc.applicationId
+    try:
+        with urllib.request.urlopen(
+                f"{base}/api/v1/applications/{app_id}/jobs", timeout=5) as r:
+            jobs = json.load(r)
+    except Exception:
+        return 0
+    stage_ids = []
+    for job in jobs:
+        if job.get("jobGroup") == job_group:
+            stage_ids.extend(job.get("stageIds", []))
+    total = 0
+    for sid in stage_ids:
+        try:
+            with urllib.request.urlopen(
+                    f"{base}/api/v1/applications/{app_id}/stages/{sid}", timeout=5) as r:
+                data = json.load(r)
+                entries = data if isinstance(data, list) else [data]
+                total += sum(e.get("shuffleWriteBytes", 0) for e in entries)
+        except Exception:
+            pass
+    return total

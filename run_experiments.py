@@ -19,9 +19,9 @@ import time
 
 import numpy as np
 
-from common import get_spark, load_blocks, xy_to_latlon
+from common import get_spark, load_blocks, load_points, shuffle_metrics, xy_to_latlon
 from kmeans import (init_centroids, parallel_kmeans, sequential_kmeans, mllib_kmeans,
-                    centroid_difference)
+                    centroid_difference, naive_kmeans)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -172,6 +172,44 @@ def exp_final(a, n):
     spark.stop()
 
 
+def exp_ablation(a):
+    print(f"\n[7] shuffle ablation, K={a.k}, {a.ablation_iter} iterations")
+    spark = session(a.master); sc = spark.sparkContext
+    rows = []
+    for n in a.ablation_sizes:
+        if not os.path.exists(path_for(a.data, n)):
+            print(f"   missing {path_for(a.data, n)}, skipped"); continue
+        print(f"  n={n:,}")
+        blocks = load_blocks(spark, path_for(a.data, n))
+        points = load_points(spark, path_for(a.data, n))
+        c0 = init_centroids(blocks, a.k, a.seed)
+
+        sc.setJobGroup(f"abl_ours_{n}", "ours")
+        ref = parallel_kmeans(sc, blocks, c0, a.ablation_iter, tol=0.0)
+        ref_sh = shuffle_metrics(sc, f"abl_ours_{n}")
+        rows.append({"n": n, "mode": "ours",
+                     "iterations": ref["iterations"], "time_s": round(ref["time"], 3),
+                     "wssse": f'{ref["wssse"]:.4e}', "centroid_diff_m": 0.0,
+                     "shuffle_bytes_per_iter": ref_sh // a.ablation_iter})
+        print(f"    ours: shuffle={ref_sh / a.ablation_iter / 1024:.1f} KB/iter")
+
+        for mode in ("per_point_group", "per_point_reduce", "partition_python"):
+            sc.setJobGroup(f"abl_{mode}_{n}", mode)
+            r = naive_kmeans(sc, points, c0, mode=mode, max_iter=a.ablation_iter, tol=0.0)
+            sh = shuffle_metrics(sc, f"abl_{mode}_{n}")
+            diff = centroid_difference(r["centroids"], ref["centroids"])
+            rows.append({"n": n, "mode": mode,
+                         "iterations": r["iterations"], "time_s": round(r["time"], 3),
+                         "wssse": f'{r["wssse"]:.4e}',
+                         "centroid_diff_m": round(float(diff.max()), 3),
+                         "shuffle_bytes_per_iter": sh // a.ablation_iter})
+            print(f"    {mode}: diff={diff.max():.3f}m, "
+                  f"shuffle={sh / a.ablation_iter / 1024:.1f} KB/iter")
+
+    write_csv("results/ablation.csv", rows)
+    spark.stop()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data")
@@ -185,12 +223,17 @@ def main():
     ap.add_argument("--tol", type=float, default=1.0, help="stop when centroids move < tol metres")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--master", default="local[*]")
-    ap.add_argument("--only", choices=["correctness", "choose_k", "data_size", "speedup", "caching", "final"])
+    ap.add_argument("--ablation-sizes", type=int, nargs="+", dest="ablation_sizes", default=None)
+    ap.add_argument("--ablation-iter", type=int, default=5, dest="ablation_iter")
+    ap.add_argument("--only", choices=["correctness", "choose_k", "data_size", "speedup",
+                                        "caching", "final", "ablation"])
     a = ap.parse_args()
 
     available = [n for n in a.sizes if os.path.exists(path_for(a.data, n))]
     small, large = available[0], available[-1]
     mid = available[1] if len(available) > 1 else small
+    if a.ablation_sizes is None:
+        a.ablation_sizes = [available[0]]
 
     plan = {
         "correctness": lambda: exp_correctness(a, small),
@@ -199,6 +242,7 @@ def main():
         "speedup": lambda: exp_speedup(a, large),
         "caching": lambda: exp_caching(a, mid),
         "final": lambda: exp_final(a, large),
+        "ablation": lambda: exp_ablation(a),
     }
     t0 = time.time()
     for name, fn in plan.items():

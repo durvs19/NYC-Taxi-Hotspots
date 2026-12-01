@@ -106,6 +106,106 @@ def mllib_kmeans(blocks, centroids, max_iter=20, tol=1.0):
     return {"centroids": np.array(model.clusterCenters), "time": elapsed, "wssse": float(wssse)}
 
 
+def naive_kmeans(sc, points, centroids, mode="per_point_reduce", max_iter=20, tol=1.0, cache=True):
+    """K-Means on a point-level RDD using three aggregation strategies.
+
+    mode: 'per_point_group'  – groupByKey (all points cross the shuffle)
+          'per_point_reduce' – reduceByKey with implicit map-side combine
+          'partition_python' – mapPartitions pre-agg in a plain Python loop
+    """
+    if cache:
+        points = points.cache()
+        points.count()
+    c = centroids.copy()
+    iter_times, shifts = [], []
+    wssse = 0.0
+    t0 = time.time()
+
+    for it in range(1, max_iter + 1):
+        ti = time.time()
+        bc = sc.broadcast(c)
+
+        if mode == "per_point_group":
+            def _grp_map(pt):
+                d2 = np.sum((bc.value - pt) ** 2, axis=1)
+                j = int(np.argmin(d2))
+                return (j, (float(pt[0]), float(pt[1]), float(d2[j])))
+
+            def _grp_agg(itr):
+                lst = list(itr)
+                n = len(lst)
+                return (np.array([sum(v[0] for v in lst) / n,
+                                  sum(v[1] for v in lst) / n], dtype=np.float64),
+                        sum(v[2] for v in lst))
+
+            agg = points.map(_grp_map).groupByKey().mapValues(_grp_agg).collectAsMap()
+            new_c = c.copy()
+            wssse = 0.0
+            for j, (mean_pt, sq) in agg.items():
+                new_c[j] = mean_pt
+                wssse += sq
+
+        elif mode == "per_point_reduce":
+            def _red_map(pt):
+                d2 = np.sum((bc.value - pt) ** 2, axis=1)
+                j = int(np.argmin(d2))
+                return (j, (float(pt[0]), float(pt[1]), float(d2[j]), 1))
+
+            agg = (points
+                   .map(_red_map)
+                   .reduceByKey(lambda a, b: (a[0]+b[0], a[1]+b[1], a[2]+b[2], a[3]+b[3]))
+                   .collectAsMap())
+            new_c = c.copy()
+            wssse = 0.0
+            for j, (sx, sy, sq, n) in agg.items():
+                if n > 0:
+                    new_c[j] = np.array([sx / n, sy / n], dtype=np.float64)
+                    wssse += sq
+
+        elif mode == "partition_python":
+            def _part_agg(rows):
+                sums = {}; counts = {}; sse = {}
+                cents = bc.value
+                for pt in rows:
+                    px, py = float(pt[0]), float(pt[1])
+                    best_j, best_d2 = 0, float("inf")
+                    for jj in range(len(cents)):
+                        dx = px - float(cents[jj, 0])
+                        dy = py - float(cents[jj, 1])
+                        d2 = dx * dx + dy * dy
+                        if d2 < best_d2:
+                            best_d2 = d2; best_j = jj
+                    if best_j not in sums:
+                        sums[best_j] = [0.0, 0.0]; counts[best_j] = 0; sse[best_j] = 0.0
+                    sums[best_j][0] += px; sums[best_j][1] += py
+                    counts[best_j] += 1; sse[best_j] += best_d2
+                return [(j, (sums[j][0], sums[j][1], sse[j], counts[j])) for j in sums]
+
+            agg = (points
+                   .mapPartitions(_part_agg)
+                   .reduceByKey(lambda a, b: (a[0]+b[0], a[1]+b[1], a[2]+b[2], a[3]+b[3]))
+                   .collectAsMap())
+            new_c = c.copy()
+            wssse = 0.0
+            for j, (sx, sy, sq, n) in agg.items():
+                if n > 0:
+                    new_c[j] = np.array([sx / n, sy / n], dtype=np.float64)
+                    wssse += sq
+
+        shift = float(np.max(np.linalg.norm(new_c - c, axis=1)))
+        bc.unpersist()
+        c = new_c
+        iter_times.append(time.time() - ti)
+        shifts.append(shift)
+        if shift < tol:
+            break
+
+    if cache:
+        points.unpersist()
+    return {"centroids": c, "iterations": it, "time": time.time() - t0,
+            "iter_times": iter_times, "shifts": shifts, "wssse": wssse}
+
+
 def centroid_difference(a, b):
     """For each centroid in a, distance (m) to the closest centroid in b."""
     d = np.linalg.norm(a[:, None, :] - b[None, :, :], axis=2)
